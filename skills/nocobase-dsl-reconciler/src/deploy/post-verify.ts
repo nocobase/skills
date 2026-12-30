@@ -149,7 +149,7 @@ export async function postVerify(
     // Check from collection defs
     const def = collDefs[pageColl];
     if (def) {
-      selectFields = def.fields
+      selectFields = (def.fields || [])
         .filter(f => f.interface === 'select')
         .map(f => f.name);
     }

@@ -132,6 +132,14 @@ exists, drop `--copy` and let validation run.
   authored elements (not tracked in `state.yaml`) are left alone.
 - **Rename** → not supported automatically. Delete + re-add.
 
+Use a name-only collection YAML (for example, `name: publications`) to
+reference an existing collection without changing its settings or fields.
+Use `referenceOnly: true` if the file also includes descriptive metadata.
+A missing referenced collection is reported rather than created. Declare
+fields or settings for a managed collection; `referenceOnly: false` permits
+an intentionally empty managed collection. Creation defaults are only applied
+to new collections, and sorting is left to NocoBase's collection configuration.
+
 Targeted pushes:
 - `--group <key>` scopes to one menu subtree
 - `--page <key>` scopes to one page

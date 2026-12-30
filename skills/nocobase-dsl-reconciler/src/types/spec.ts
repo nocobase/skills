@@ -282,7 +282,9 @@ export interface CollectionDef {
    * etc.) refuse to bind: "current collection is not a comment collection".
    */
   template?: string;
-  title: string;
+  title?: string;
+  /** Reference an existing collection without applying fields or settings. */
+  referenceOnly?: boolean;
   titleField?: string;
   fields: FieldDef[];
   /** Raw SQL DDL that travels with the collection — captured by pull, deployed

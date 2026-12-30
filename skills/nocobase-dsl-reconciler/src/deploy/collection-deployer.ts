@@ -6,9 +6,12 @@
  * - Handles fields in one call (auto-derives type, uiSchema from interface)
  * - Validates field definitions server-side
  */
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type { NocoBaseClient } from '../client';
 import type { CollectionDef, FieldDef } from '../types/spec';
 import { catchSwallow } from '../utils/swallow';
+import { loadYaml } from '../utils/yaml';
 
 /**
  * Convert our DSL FieldDef to collections:apply field format.
@@ -52,6 +55,33 @@ function toApplyField(fd: FieldDef): Record<string, unknown> {
   return field;
 }
 
+/** Read project collection YAML without synthesizing update settings. */
+export function readCollectionDefinitions(collDir: string): Record<string, CollectionDef> {
+  const definitions: Record<string, CollectionDef> = {};
+  if (!fs.existsSync(collDir)) return definitions;
+  for (const f of fs.readdirSync(collDir).filter(f => f.endsWith('.yaml'))) {
+    const coll = loadYaml<Record<string, unknown>>(path.join(collDir, f));
+    const name = (coll.name as string) || f.replace('.yaml', '');
+    definitions[name] = {
+      title: (coll.title as string) || undefined,
+      referenceOnly: coll.referenceOnly as boolean | undefined,
+      titleField: (coll.titleField as string) || undefined,
+      fields: (coll.fields as CollectionDef['fields']) || [],
+      triggers: (coll.triggers as CollectionDef['triggers']) || undefined,
+      template: (coll.template as string) || undefined,
+    };
+  }
+  return definitions;
+}
+
+/** A name-only collection declaration is a reference, not an empty schema. */
+function isReferenceCollection(def: CollectionDef): boolean {
+  return def.referenceOnly === true || (
+    def.referenceOnly !== false && !def.title && !def.titleField && !def.template
+    && !def.fields?.length && !def.triggers?.length
+  );
+}
+
 /**
  * Ensure a collection exists with all specified fields.
  * Uses collections:apply for idempotent upsert.
@@ -62,6 +92,17 @@ export async function ensureCollection(
   def: CollectionDef,
   log: (msg: string) => void = console.log,
 ): Promise<void> {
+  // Resolve existence before attempting writes. If lookup fails, do not
+  // assume the collection is new and send creation defaults to a live table.
+  const exists = await nb.collections.exists(name);
+  if (isReferenceCollection(def)) {
+    if (!exists) throw new Error(`Referenced collection ${name} not found`);
+    log(`  = collection: ${name} (reference only)`);
+    return;
+  }
+
+  const declaredFields = def.fields || [];
+
   // Skip system columns — NocoBase auto-creates these
   const SYSTEM_FIELDS = new Set(['id', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdById', 'updatedById']);
 
@@ -73,39 +114,45 @@ export async function ensureCollection(
   // back as snowflakeId despite source DB being bigint), so we fix it here
   // at deploy time rather than chase every pull bug.
   const fkNames = new Set<string>();
-  for (const fd of def.fields) {
+  for (const fd of declaredFields) {
     if (['m2o', 'o2m', 'o2o'].includes(fd.interface) && fd.foreignKey) {
       const targetKey = fd.targetField || 'id';
       if (targetKey === 'id') fkNames.add(fd.foreignKey);
     }
   }
   const STRING_BACKED = new Set(['snowflakeId', 'uuid', 'nanoid']);
-  for (const fd of def.fields) {
+  for (const fd of declaredFields) {
     if (fkNames.has(fd.name) && STRING_BACKED.has(fd.interface)) {
       log(`  ⚠ ${name}.${fd.name}: interface=${fd.interface} would create varchar — coercing to integer (FK to bigint id)`);
       fd.interface = 'integer';
     }
   }
 
-  const fields = def.fields.filter(f => !SYSTEM_FIELDS.has(f.name)).map(toApplyField);
+  const fields = declaredFields.filter(f => !SYSTEM_FIELDS.has(f.name)).map(toApplyField);
 
-  // Auto-detect titleField: first 'name' or 'title' field, or explicit from def
-  const titleField = def.titleField
-    || (def.fields.some(f => f.name === 'name') ? 'name' : undefined)
-    || (def.fields.some(f => f.name === 'title') ? 'title' : undefined);
+  // Infer a title field only when creating a collection. Existing collections
+  // may already use a different field as their display title.
+  const titleField = def.titleField || (!exists
+    ? (declaredFields.some(f => f.name === 'name') ? 'name' : undefined)
+      || (declaredFields.some(f => f.name === 'title') ? 'title' : undefined)
+    : undefined);
 
   try {
     await nb.collections.apply({
       name,
-      title: def.title,
+      ...(def.title ? { title: def.title } : !exists ? { title: name } : {}),
       fields,
-      autoGenId: true,
-      createdAt: true,
-      updatedAt: true,
-      createdBy: true,
-      updatedBy: true,
-      sortable: true,
-      filterTargetKey: 'id',
+      // Creation defaults must not overwrite metadata on an existing table.
+      // Leave sortable to NocoBase's collection/template configuration: setting
+      // it during an update can advertise a sort column that does not exist.
+      ...(!exists ? {
+        autoGenId: true,
+        createdAt: true,
+        updatedAt: true,
+        createdBy: true,
+        updatedBy: true,
+        filterTargetKey: 'id',
+      } : {}),
       ...(titleField ? { titleField } : {}),
       // Template ('comment' / 'tree' / 'calendar' / etc.) controls which
       // NocoBase plugin blocks the collection unlocks. Default 'general'
@@ -114,7 +161,7 @@ export async function ensureCollection(
       // duplicated collections ("not a comment collection" error).
       ...(def.template ? { template: def.template } : {}),
     });
-    if (!titleField) {
+    if (!exists && !titleField) {
       log(`  ⚠ collection ${name}: no titleField (add a name/title field, or set titleField explicitly)`);
     }
     log(`  = collection: ${name}${titleField ? ` (titleField: ${titleField})` : ''}`);
@@ -149,24 +196,26 @@ async function ensureCollectionLegacy(
   if (exists) {
     log(`  = collection: ${name}`);
   } else {
-    await nb.collections.create(name, def.title);
+    await nb.collections.create(name, def.title || name);
     log(`  + collection: ${name}`);
   }
 
   // Set titleField
-  const tf = def.titleField
-    || (def.fields.some(f => f.name === 'name') ? 'name' : undefined)
-    || (def.fields.some(f => f.name === 'title') ? 'title' : undefined);
+  const fields = def.fields || [];
+  const tf = def.titleField || (!exists
+    ? (fields.some(f => f.name === 'name') ? 'name' : undefined)
+      || (fields.some(f => f.name === 'title') ? 'title' : undefined)
+    : undefined);
   if (tf) {
     try {
       await nb.http.post(`${nb.baseUrl}/api/collections:update?filterByTk=${name}`, { titleField: tf });
       log(`  = collection: ${name} (titleField: ${tf})`);
     } catch (e) { catchSwallow(e, 'best effort'); }
-  } else {
+  } else if (!exists) {
     log(`  ⚠ collection ${name}: no titleField (add a name or title field, or set titleField in YAML)`);
   }
 
-  for (const fd of def.fields) {
+  for (const fd of fields) {
     try {
       const meta = await nb.collections.fieldMeta(name);
       if (fd.name in meta) {
@@ -209,6 +258,7 @@ export async function ensureAllCollections(
     ? (entry: [string, CollectionDef]) => onlyNames.has(entry[0])
     : (_: [string, CollectionDef]) => true;
   const entries = Object.entries(collections).filter(filterFn);
+  const managedEntries: [string, CollectionDef][] = [];
   for (const [name, def] of entries) {
     // Robust: don't let one collection's failure terminate the whole deploy.
     // ensureCollection has its own per-step try/catch for apply + legacy
@@ -216,14 +266,15 @@ export async function ensureAllCollections(
     // otherwise kill ensureAllCollections + the rest of project deploy.
     try {
       await ensureCollection(nb, name, def, log);
+      if (!isReferenceCollection(def)) managedEntries.push([name, def]);
     } catch (e) {
       log(`  ✗ collection ${name}: ${e instanceof Error ? e.message.slice(0, 200) : e}`);
     }
   }
 
   // Post-create validation + repair for m2o fields
-  for (const [name, def] of entries) {
-    for (const fd of def.fields) {
+  for (const [name, def] of managedEntries) {
+    for (const fd of def.fields || []) {
       if (fd.interface !== 'm2o' || !fd.target) continue;
 
       // Ensure FK field is registered in metadata (collections:apply may not auto-create it)
@@ -254,7 +305,7 @@ export async function ensureAllCollections(
   // Apply collection.triggers — raw SQL DDL that travels with the collection.
   // We do this AFTER all collections+fields exist so the SQL can reference
   // any column. drop+create per object so reruns are idempotent.
-  for (const [name, def] of entries) {
+  for (const [name, def] of managedEntries) {
     if (!def.triggers?.length) continue;
     log(`    triggers on ${name}: applying ${def.triggers.length}`);
     const { execSql, dropSqlObject } = await import('../utils/sql-exec');
@@ -276,7 +327,7 @@ export async function ensureAllCollections(
   // Apply collection.triggers — raw SQL DDL that travels with the collection.
   // We do this AFTER all collections+fields exist so the SQL can reference
   // any column. drop+create per object so reruns are idempotent.
-  for (const [name, def] of entries) {
+  for (const [name, def] of managedEntries) {
     if (!def.triggers?.length) continue;
     log(`    triggers on ${name}: applying ${def.triggers.length}`);
     const { execSql, dropSqlObject } = await import('../utils/sql-exec');
