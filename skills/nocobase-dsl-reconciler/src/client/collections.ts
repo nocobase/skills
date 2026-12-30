@@ -49,7 +49,7 @@ export class CollectionsApi {
     const resp = await this.http.post(`${this.baseUrl}/api/collections:create`, {
       name, title, logging: true,
       autoGenId: true, createdAt: true, updatedAt: true,
-      createdBy: true, updatedBy: true, sortable: true,
+      createdBy: true, updatedBy: true,
     });
     return resp.data.data;
   }

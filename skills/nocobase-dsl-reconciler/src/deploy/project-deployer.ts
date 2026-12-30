@@ -20,11 +20,11 @@ import * as path from 'node:path';
 import { NocoBaseClient } from '../client';
 import { createDeployContext, type DeployContext } from './deploy-context';
 import type { ModuleState, PageState, BlockState } from '../types/state';
-import type { StructureSpec, PageSpec, BlockSpec, PopupSpec, CollectionDef, EnhanceSpec } from '../types/spec';
+import type { StructureSpec, PageSpec, BlockSpec, PopupSpec, EnhanceSpec } from '../types/spec';
 import { loadYaml, saveYaml, dumpYaml } from '../utils/yaml';
 import { buildGraph } from '../graph/graph-builder';
 import { slugify } from '../utils/slugify';
-import { ensureAllCollections } from './collection-deployer';
+import { ensureAllCollections, readCollectionDefinitions } from './collection-deployer';
 import { deploySurface, type SurfaceOpts } from './surface-deployer';
 import { deployPopup, type PopupOpts } from './popups/popup-deployer';
 import { expandPopups } from './popups/popup-expander';
@@ -84,21 +84,7 @@ export async function deployProject(
   checkIcons(routes);
 
   // Read collections
-  const collDefs: Record<string, CollectionDef> = {};
-  const collDir = path.join(root, 'collections');
-  if (fs.existsSync(collDir)) {
-    for (const f of fs.readdirSync(collDir).filter(f => f.endsWith('.yaml'))) {
-      const coll = loadYaml<Record<string, unknown>>(path.join(collDir, f));
-      const name = (coll.name as string) || f.replace('.yaml', '');
-      collDefs[name] = {
-        title: (coll.title as string) || name,
-        titleField: (coll.titleField as string) || undefined,
-        fields: (coll.fields as CollectionDef['fields']) || [],
-        triggers: (coll.triggers as CollectionDef['triggers']) || undefined,
-        template: (coll.template as string) || undefined,
-      };
-    }
-  }
+  const collDefs = readCollectionDefinitions(path.join(root, 'collections'));
 
   // Discover all pages from directory tree
   // --group only controls the target menu group name in NocoBase, not page file discovery
